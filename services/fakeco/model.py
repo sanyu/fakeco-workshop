@@ -2,7 +2,8 @@
 
 create() takes and returns the shape of the Anthropic Messages API, so a real provider can be put behind the same call later. What the scripted model
 "decides" comes from agents/policies.py; this module simulates the rest of a model call: token counts, latency, the context window, HTTP 429 with a
-retry, and a call that hangs. The only span it makes is the HTTP request to the provider, as an HTTP client library would.
+retry, and a call that hangs. Each call is a `chat <model>` span of the OpenTelemetry GenAI semantic conventions (the models, the token usage, the
+finish reason, error.type); inside it is the HTTP request to the provider, as an HTTP client library would make it.
 """
 import asyncio, json, math, os, random, secrets
 
@@ -70,28 +71,35 @@ async def _post(status, seconds, error=None):
             telemetry.fail(sp, str(status), error)
 
 
-async def create(agent, system, messages, tools, decide, *, stall=False):
-    """One model call. `decide(system, messages, tools)` returns the content blocks of the answer.
-    stall: the provider never answers (the caller gives up and cancels). Raises ModelError when the request is rejected."""
+async def create(agent, system, messages, tools, decide, *, stall=False, attrs=None):
+    """One model call, as a `chat <model>` CLIENT span. `decide(system, messages, tools)` returns the content blocks of the answer.
+    attrs: what the caller knows about the call (the agent, the conversation, the customer), for the span.
+    stall: the provider never answers (the caller gives up and cancels). Raises ModelError when the request is rejected: the span then has that
+    error type as error.type and no token usage, because a rejected request is not billed."""
     in_tok = OVERHEAD_TOKENS.get(agent, 620) + max(1, len(jd(parts(messages))) // 4)
     name = config.model_for(agent)
-    if stall:
-        await asyncio.Event().wait()
-    if in_tok > config.CONTEXT_LIMIT_TOKENS:   # rejected before anything is generated
-        message = f"prompt is too long: {in_tok} tokens > {config.CONTEXT_LIMIT_TOKENS} maximum"
-        await _post(400, random.uniform(.4, .9), message)
-        raise ModelError("ContextWindowExceededError", message, 400)
-    content = decide(system, messages, tools)
-    out_tok = max(1, len(jd(content)) // 4)
-    reason = "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn"
-    if await faults.hit("model_rate_limit"):
-        await _post(429, random.uniform(.06, .15), "provider rate limit (HTTP 429)")
-        await asyncio.sleep(random.uniform(.5, 1.5) * speed())
-    # latency as on a real provider, for Haiku: reading the prompt (about 1 s per 25k input tokens), reasoning over the tool results that just came
-    # back (about 1.3 s each), then writing the answer (6 ms per output token); a slower model takes its MODEL_WEIGHTS times as long
-    results = sum(1 for b in messages[-1]["content"] if b.get("type") == "tool_result") if isinstance(messages[-1]["content"], list) else 0
-    noise, factor = math.exp(random.gauss(0, .22)), await faults.factor("model_slow") * weight(name)
-    first = (.6 + in_tok / 25_000 + 1.3 * results) * noise * factor   # until the first token
-    await _post(200, first + 6 * out_tok / 1000 * noise * factor)
-    return {"id": new_id("msg_"), "role": "assistant", "model": name, "content": content, "stop_reason": reason,
-            "usage": {"input_tokens": in_tok, "output_tokens": out_tok}}
+    with telemetry.span(f"chat {name}", {**(attrs or {}), "gen_ai.operation.name": "chat", "gen_ai.provider.name": config.PROVIDER, "gen_ai.request.model": name,
+                                        "server.address": "api.anthropic.com", **SIMULATED}, kind=SpanKind.CLIENT) as sp:
+        if stall:
+            await asyncio.Event().wait()
+        if in_tok > config.CONTEXT_LIMIT_TOKENS:   # rejected before anything is generated
+            message = f"prompt is too long: {in_tok} tokens > {config.CONTEXT_LIMIT_TOKENS} maximum"
+            await _post(400, random.uniform(.4, .9), message)
+            raise ModelError("ContextWindowExceededError", message, 400)
+        content = decide(system, messages, tools)
+        out_tok = max(1, len(jd(content)) // 4)
+        reason = "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn"
+        if await faults.hit("model_rate_limit"):
+            await _post(429, random.uniform(.06, .15), "provider rate limit (HTTP 429)")
+            await asyncio.sleep(random.uniform(.5, 1.5) * speed())
+        # latency as on a real provider, for Haiku: reading the prompt (about 1 s per 25k input tokens), reasoning over the tool results that just came
+        # back (about 1.3 s each), then writing the answer (6 ms per output token); a slower model takes its MODEL_WEIGHTS times as long
+        results = sum(1 for b in messages[-1]["content"] if b.get("type") == "tool_result") if isinstance(messages[-1]["content"], list) else 0
+        noise, factor = math.exp(random.gauss(0, .22)), await faults.factor("model_slow") * weight(name)
+        first = (.6 + in_tok / 25_000 + 1.3 * results) * noise * factor   # until the first token
+        await _post(200, first + 6 * out_tok / 1000 * noise * factor)
+        reply = {"id": new_id("msg_"), "role": "assistant", "model": name, "content": content, "stop_reason": reason,
+                 "usage": {"input_tokens": in_tok, "output_tokens": out_tok}}
+        sp.set_attributes({"gen_ai.response.id": reply["id"], "gen_ai.response.model": reply["model"], "gen_ai.response.finish_reasons": [reason],
+                           "gen_ai.usage.input_tokens": in_tok, "gen_ai.usage.output_tokens": out_tok})
+        return reply

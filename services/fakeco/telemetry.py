@@ -1,6 +1,6 @@
 """OpenTelemetry setup: traces and logs over OTLP/HTTP to the collector. See exporting() for when it exports.
 No metrics: the traces have every request, and the collector sends the pod and container metrics (k8s/collector.yaml)."""
-import logging, os
+import contextlib, logging, os
 
 from opentelemetry import trace
 from opentelemetry._logs import get_logger_provider, set_logger_provider
@@ -92,6 +92,18 @@ def init(service):
 
 def tracer():
     return trace.get_tracer("fakeco")
+
+
+@contextlib.contextmanager
+def span(name, attributes=None, kind=trace.SpanKind.INTERNAL):
+    """A span of tracer(), current while the block runs. An exception that leaves the block marks it failed (fail()), with the exception's
+    error_type when it has one (model.ModelError), else its class name. A cancelled task counts as a failure too."""
+    with tracer().start_as_current_span(name, kind=kind, attributes=attributes, record_exception=False, set_status_on_exception=False) as sp:
+        try:
+            yield sp
+        except BaseException as e:
+            fail(sp, getattr(e, "error_type", None) or type(e).__name__, str(e) or type(e).__name__)
+            raise
 
 
 def logger(name):
